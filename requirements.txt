@@ -3,3 +3,4 @@ python-nmap
 openai
 bottle 
 rich
+waitress
