@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SUBNET = "192.168.0.0/24"
 
-# Fast-scan tuning — safe to push higher on a clean local LAN.
+# Fast-scan tuning safe to push higher on a clean local LAN.
 FAST_SCAN_ARGS = "-sS -p- -T4 -n --min-rate 1000 --max-retries 1"
 VERSION_SCAN_ARGS = "-sV -n"
 # -O needs root (same as -sS) and a handful of open+closed ports to work well.
