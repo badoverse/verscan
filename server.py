@@ -2,11 +2,201 @@ from bottle import route, run, response, request, FormsDict
 import nmap
 import json
 import re
+import platform
+import subprocess
+import ipaddress
 import threading
 from typing import Optional, cast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-SUBNET = "192.168.0.0/24"
+DEFAULT_SUBNET = "192.168.0.0/24" #fallback
+_SKIP_IFACE_PREFIXES = (
+    "lo", "docker", "veth", "br-", "virbr", "tun", "tap", "utun",
+    "awdl", "llw", "bridge", "wg", "tailscale", "zt", "ppp",
+)
+
+
+class _Candidate:
+    """One IPv4 interface found on the machine, plus enough info to score it."""
+    __slots__ = ("iface", "network", "ip", "has_default_route")
+
+    def __init__(self, iface: str, network: "ipaddress.IPv4Network", ip: str, has_default_route: bool):
+        self.iface = iface
+        self.network = network
+        self.ip = ip
+        self.has_default_route = has_default_route
+
+    def __repr__(self):
+        return f"{self.iface}: {self.network} (default_route={self.has_default_route})"
+
+
+def _default_route_iface() -> Optional[str]:
+    """Best-effort lookup of which interface currently carries the default
+    route — the interface a "real" LAN scan should almost always target."""
+    system = platform.system()
+    try:
+        if system == "Windows":
+            return None  # handled per-adapter via ipconfig's "Default Gateway" field instead
+        elif system == "Darwin":
+            out = subprocess.check_output(["route", "-n", "get", "default"], text=True, timeout=5)
+            m = re.search(r'interface:\s*(\S+)', out)
+            return m.group(1) if m else None
+        else:
+            out = subprocess.check_output(["ip", "route", "show", "default"], text=True, timeout=5)
+            m = re.search(r'\bdev\s+(\S+)', out)
+            return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def _collect_candidates_linux() -> list[_Candidate]:
+    """Enumerates every usable IPv4 interface va `ip -o -4 addr show`
+    (falls back to `ifconfig` if `ip` isn't installed, e.g. minimal macOS)."""
+    default_iface = _default_route_iface()
+
+    try:
+        out = subprocess.check_output(["ip", "-o", "-4", "addr", "show"], text=True, timeout=5)
+    except FileNotFoundError:
+        out = subprocess.check_output(["ifconfig"], text=True, timeout=5)
+        return _collect_candidates_ifconfig(out, default_iface)
+
+    candidates: list[_Candidate] = []
+    for line in out.splitlines():
+        m = re.search(r'inet (\d+\.\d+\.\d+\.\d+/\d+)', line)
+        if not m:
+            continue
+        ip_cidr = m.group(1)
+        if ip_cidr.startswith('127.'):
+            continue
+        iface_match = re.match(r'\d+:\s+(\S+)', line)
+        iface = iface_match.group(1) if iface_match else ""
+        if iface.startswith(_SKIP_IFACE_PREFIXES):
+            continue
+        iface_obj = ipaddress.IPv4Interface(ip_cidr)
+        candidates.append(_Candidate(
+            iface=iface,
+            network=iface_obj.network,
+            ip=str(iface_obj.ip),
+            has_default_route=(iface == default_iface),
+        ))
+    return candidates
+
+
+def _collect_candidates_ifconfig(out: str, default_iface: Optional[str]) -> list[_Candidate]:
+    """Fallback enumerator for macOS/BSD-style `ifconfig` output."""
+    candidates: list[_Candidate] = []
+    for block in re.split(r'\n(?=\S)', out):
+        iface_match = re.match(r'^(\S+?):', block)
+        iface = iface_match.group(1) if iface_match else ""
+        if not iface or iface.startswith(_SKIP_IFACE_PREFIXES):
+            continue
+        ip_match = re.search(r'inet (\d+\.\d+\.\d+\.\d+)\s+netmask (0x[0-9a-fA-F]+)', block)
+        if not ip_match:
+            continue
+        ip = ip_match.group(1)
+        if ip.startswith('127.'):
+            continue
+        netmask_hex = ip_match.group(2)
+        netmask = ".".join(str((int(netmask_hex, 16) >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+        iface_obj = ipaddress.IPv4Interface(f"{ip}/{netmask}")
+        candidates.append(_Candidate(
+            iface=iface,
+            network=iface_obj.network,
+            ip=str(iface_obj.ip),
+            has_default_route=(iface == default_iface),
+        ))
+    return candidates
+
+
+def _collect_candidates_windows() -> list[_Candidate]:
+    """Enumerates every adapter block from `ipconfig`. Since Windows doesn't
+    give us a one-liner for "the" default route interface the way Linux/macOS
+    do, an adapter counts as having the default route if `ipconfig` lists a
+    non-empty Default Gateway for it — in practice only your active
+    LAN/Wi-Fi adapter has one."""
+    out = subprocess.check_output(["ipconfig"], text=True, timeout=5)
+    candidates: list[_Candidate] = []
+    for block in re.split(r'\r?\n\r?\n', out):
+        header_match = re.search(r'^(.*adapter.*):\s*$', block, re.MULTILINE | re.IGNORECASE)
+        iface = header_match.group(1).strip() if header_match else "unknown adapter"
+        ip_match = re.search(r'IPv4 Address[.\s]*:\s*([\d.]+)', block)
+        mask_match = re.search(r'Subnet Mask[.\s]*:\s*([\d.]+)', block)
+        if not (ip_match and mask_match):
+            continue
+        ip = ip_match.group(1)
+        mask = mask_match.group(1)
+        if ip.startswith(('169.254.', '127.')):
+            continue
+        gw_match = re.search(r'Default Gateway[.\s]*:\s*([\d.]+)', block)
+        iface_obj = ipaddress.IPv4Interface(f"{ip}/{mask}")
+        candidates.append(_Candidate(
+            iface=iface,
+            network=iface_obj.network,
+            ip=str(iface_obj.ip),
+            has_default_route=bool(gw_match),
+        ))
+    return candidates
+
+
+def _score(c: _Candidate) -> int:
+    """Higher is better. Default-route interface wins almost every time
+    since that's the link actually carrying your internet-bound traffic —
+    everything else is a tiebreaker for the rare case (or VPN-less)
+    machines with more than one active LAN link."""
+    score = 0
+    if c.has_default_route:
+        score += 1000
+    ip = c.network.network_address
+    if ip.is_private:
+        score += 100
+        octet1 = int(str(ip).split('.')[0])
+        if octet1 == 192:
+            score += 30
+        elif octet1 == 10:
+            score += 20
+        elif octet1 == 172:
+            score += 10
+    score += max(0, 32 - c.network.prefixlen)
+    return score
+
+
+def list_candidate_subnets() -> list[_Candidate]:
+    """Enumerates every usable IPv4 interface on the machine (via `ip addr`/
+    `ifconfig` on Linux/macOS, `ipconfig` on Windows). Doesn't pick one —
+    that decision is left to whoever calls this (the /api/subnets endpoint,
+    so the CLI can ask the user)."""
+    system = platform.system()
+    if system == "Windows":
+        candidates = _collect_candidates_windows()
+    else:
+        candidates = _collect_candidates_linux()
+    return sorted(candidates, key=_score, reverse=True)
+
+
+def recommend_subnet() -> str:
+    """Best-effort single recommendation, used only as: (a) the label shown
+    as 'recommended' alongside the full candidate list, and (b) the
+    fallback SUBNET used if a request to /api/scan doesn't specify one
+    explicitly. Falls back to DEFAULT_SUBNET if nothing usable is found."""
+    try:
+        candidates = list_candidate_subnets()
+        if not candidates:
+            raise RuntimeError("no usable IPv4 interfaces found")
+
+        for c in candidates:
+            print(f"[SERVER]   candidate: {c.iface} -> {c.network} "
+                  f"(ip={c.ip}, default_route={c.has_default_route}, score={_score(c)})")
+
+        best = candidates[0]
+        subnet = str(best.network)
+        print(f"[SERVER] Recommended local subnet: {subnet} (via interface {best.iface})")
+        return subnet
+    except Exception as e:
+        print(f"[SERVER] Subnet auto-detection failed ({e}), falling back to {DEFAULT_SUBNET}")
+        return DEFAULT_SUBNET
+
+
+SUBNET = recommend_subnet()
 
 # Fast-scan tuning safe to push higher on a clean local LAN.
 FAST_SCAN_ARGS = "-sS -p- -T4 -n --min-rate 1000 --max-retries 1"
@@ -307,22 +497,60 @@ def get_progress():
     return json.dumps(get_progress_snapshot())
 
 
+@route('/api/subnets')
+def get_subnets():
+    """Lists every candidate LAN subnet found on this machine, so a client
+    (the CLI) can ask the user which one to scan instead of the backend
+    silently picking for them."""
+    response.content_type = 'application/json'
+    try:
+        candidates = list_candidate_subnets()
+    except Exception as e:
+        return json.dumps({"subnets": [], "recommended": DEFAULT_SUBNET, "error": str(e)})
+
+    recommended = str(candidates[0].network) if candidates else DEFAULT_SUBNET
+    return json.dumps({
+        "subnets": [
+            {
+                "cidr": str(c.network),
+                "iface": c.iface,
+                "ip": c.ip,
+                "has_default_route": c.has_default_route,
+                "score": _score(c),
+            }
+            for c in candidates
+        ],
+        "recommended": recommended,
+    })
+
+
 @route('/api/scan')
 def scan_network():
     response.content_type = 'application/json'
 
     query_params: FormsDict = cast(FormsDict, request.query)
     target_host: Optional[str] = query_params.get('host') or None
+    requested_subnet: Optional[str] = query_params.get('subnet') or None
 
-    reset_progress(SUBNET)
+    if requested_subnet:
+        try:
+            ipaddress.ip_network(requested_subnet, strict=False)
+        except ValueError:
+            set_phase("error")
+            return json.dumps({"error": f"Invalid subnet: {requested_subnet}"})
+        subnet_to_use = requested_subnet
+    else:
+        subnet_to_use = SUBNET
+
+    reset_progress(subnet_to_use)
 
     try:
         if target_host:
             active_hosts = [target_host]
             print(f"[SERVER] Targeted scan requested for {target_host}")
         else:
-            print(f"[SERVER] Step 1: Discovering hosts on {SUBNET} (-sn -PR)...")
-            active_hosts = discover_hosts(SUBNET)
+            print(f"[SERVER] Step 1: Discovering hosts on {subnet_to_use} (-sn -PR)...")
+            active_hosts = discover_hosts(subnet_to_use)
             print(f"[SERVER] Found {len(active_hosts)} active host(s).")
     except Exception as e:
         set_phase("error")
@@ -330,7 +558,7 @@ def scan_network():
 
     if not active_hosts:
         set_phase("done")
-        return json.dumps({"subnet": SUBNET, "hosts_up": 0, "data": {}})
+        return json.dumps({"subnet": subnet_to_use, "hosts_up": 0, "data": {}})
 
     set_phase("scanning")
     init_host_progress(active_hosts)
@@ -362,7 +590,7 @@ def scan_network():
     set_phase("done")
     print("[SERVER] Scan complete. Sending JSON response.")
     return json.dumps({
-        "subnet": SUBNET,
+        "subnet": subnet_to_use,
         "hosts_up": len(active_hosts),
         "data": network_data
     })
@@ -373,6 +601,7 @@ HTTP_SERVER_THREADS = 4
 
 if __name__ == '__main__':
     print("[*] Starting VERSCAN backend on http://127.0.0.1:8080")
+    print(f"[*] Recommended/default subnet: {SUBNET} (client picks via /api/subnets)")
     print("[*] NOTE: -sS and -O require root privileges (run with sudo, or grant")
     print("           CAP_NET_RAW/CAP_NET_ADMIN to your python binary via setcap).")
     print(f"[*] Using Waitress with a fixed pool of {HTTP_SERVER_THREADS} threads "

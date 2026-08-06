@@ -12,6 +12,7 @@ from rich.table import Table
 from rich.panel import Panel
 from rich.markdown import Markdown
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
+from rich.prompt import Prompt
 
 console = Console()
 
@@ -24,6 +25,7 @@ DEFAULT_MODEL = "qwen3:8b"
 BACKEND_BASE = "http://localhost:8080"
 BACKEND_URL = f"{BACKEND_BASE}/api/scan"
 PROGRESS_URL = f"{BACKEND_BASE}/api/progress"
+SUBNETS_URL = f"{BACKEND_BASE}/api/subnets"
 POLL_INTERVAL = 0.4  # seconds between progress polls while a scan is running
 
 
@@ -38,18 +40,84 @@ def _fetch_progress_snapshot() -> dict:
         return {}
 
 
+def fetch_subnet_options() -> dict:
+    """Fetches every candidate LAN subnet the backend found on the host
+    machine, plus which one it'd recommend. Raises SystemExit on failure
+    since there's nothing useful to do without the backend up."""
+    try:
+        with urllib.request.urlopen(SUBNETS_URL, timeout=5) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        console.print(f"[bold red]✗ Could not reach backend for subnet list:[/] {e}")
+        console.print("[yellow]Make sure server.py is running (as root, for -sS)![/]")
+        raise SystemExit(1)
+
+
+def choose_subnet() -> str:
+    """Shows every subnet the backend detected and asks the user which one
+    to scan, defaulting to the backend's recommendation if they just hit
+    enter."""
+    info = fetch_subnet_options()
+    subnets = info.get("subnets", [])
+    recommended = info.get("recommended")
+
+    if not subnets:
+        console.print(
+            f"[yellow]Backend couldn't detect any network interfaces; "
+            f"using fallback subnet {recommended}.[/]"
+        )
+        return recommended or "192.168.0.0/24"
+
+    table = Table(title="Available subnets", box=None, pad_edge=False)
+    table.add_column("#", justify="right", style="bold")
+    table.add_column("Subnet", style="cyan")
+    table.add_column("Interface", style="magenta")
+    table.add_column("Local IP", style="green")
+    table.add_column("Default route", style="yellow")
+
+    default_choice = "1"
+    for i, s in enumerate(subnets, start=1):
+        is_recommended = s["cidr"] == recommended
+        if is_recommended:
+            default_choice = str(i)
+        subnet_label = s["cidr"] + ("  [bold green](recommended)[/]" if is_recommended else "")
+        table.add_row(
+            str(i),
+            subnet_label,
+            s["iface"],
+            s["ip"],
+            "yes" if s["has_default_route"] else "",
+        )
+    console.print(table)
+
+    choice = Prompt.ask(
+        "Which subnet would you like to scan?",
+        choices=[str(i) for i in range(1, len(subnets) + 1)],
+        default=default_choice,
+    )
+    chosen = subnets[int(choice) - 1]
+    console.print(f"[dim]Scanning {chosen['cidr']} via {chosen['iface']} ({chosen['ip']})...[/]")
+    return chosen["cidr"]
+
+
 DONE_STAGES = {"done", "error"}
 
 
-def fetch_scan_data(host: Optional[str] = None) -> dict:
+def fetch_scan_data(host: Optional[str] = None, subnet: Optional[str] = None) -> dict:
     """Fetch network scan JSON from the local backend server, showing a live
     progress bar (with percentage) driven by polling /api/progress while the
     actual /api/scan request runs in a background thread.
     If `host` is given, only that host is (re)scanned much faster
-    than a full subnet sweep."""
+    than a full subnet sweep. If `subnet` is given, it overrides the
+    backend's own default/recommended subnet for a full sweep."""
     url = BACKEND_URL
+    params = {}
     if host:
-        url += "?" + urllib.parse.urlencode({"host": host})
+        params["host"] = host
+    if subnet:
+        params["subnet"] = subnet
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
 
     result: dict = {}
     error: dict = {}
@@ -88,8 +156,6 @@ def fetch_scan_data(host: Optional[str] = None) -> dict:
                 if known_total != total:
                     progress.update(task, total=total)
                     known_total = total
-                # Surface whatever a still-running host is currently doing,
-                # falling back to a plain X/Y count if everything is queued.
                 in_flight = [
                     h.get("status", "") for h in hosts.values()
                     if h.get("stage") not in DONE_STAGES and h.get("stage") != "queued"
@@ -99,8 +165,6 @@ def fetch_scan_data(host: Optional[str] = None) -> dict:
 
             time.sleep(POLL_INTERVAL)
 
-        # Drain one final snapshot so the bar lands on 100% instead of
-        # freezing partway through if the request finishes between polls.
         final_snap = _fetch_progress_snapshot()
         final_hosts = final_snap.get("hosts", {}) or {}
         final_total = len(final_hosts) if final_hosts else (known_total or 1)
@@ -257,6 +321,8 @@ def enrich_with_ai(scan_payload: dict, model: str) -> str:
 def parse_args():
     parser = argparse.ArgumentParser(description="VERSCAN — local network scanner + AI report")
     parser.add_argument("--host", help="Scan only this IP instead of the full subnet (faster)")
+    parser.add_argument("--subnet", help="Subnet to scan in CIDR form (e.g. 192.168.1.0/24). "
+                                          "Skips the interactive subnet prompt if given.")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model to use (default: {DEFAULT_MODEL})")
     parser.add_argument("--no-ai", action="store_true", help="Skip AI enrichment, just show the scan table")
     return parser.parse_args()
@@ -267,7 +333,13 @@ def main():
 
     console.rule("[bold blue]VERSCAN")
 
-    scan_result = fetch_scan_data(host=args.host)
+    subnet: Optional[str] = None
+    if not args.host:
+        # A targeted single-host scan doesn't need a subnet at all. Otherwise,
+        # use --subnet if given, or ask the user which one they want.
+        subnet = args.subnet or choose_subnet()
+
+    scan_result = fetch_scan_data(host=args.host, subnet=subnet)
     render_scan_table(scan_result)
 
     if args.no_ai:
